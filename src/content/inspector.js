@@ -633,6 +633,12 @@
     positionXray();
   }
 
+  /** `visibility:hidden`, `opacity:0` and a `display:none` ancestor all keep a non-zero rect. */
+  const isVisible = (el) =>
+    typeof el.checkVisibility === 'function'
+      ? el.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })
+      : true;
+
   const overlaps = (a, b) =>
     a.left < b.left + b.w && a.left + a.w > b.left && a.top < b.top + b.h && a.top + a.h > b.top;
 
@@ -646,7 +652,7 @@
       const placed = [];
 
       for (const { el, label } of state.xrayItems) {
-        const r = el.isConnected ? el.getBoundingClientRect() : null;
+        const r = el.isConnected && isVisible(el) ? el.getBoundingClientRect() : null;
         const offscreen =
           !r || (!r.width && !r.height) || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw;
         if (offscreen) {
@@ -676,10 +682,30 @@
   }
 
   const XRAY_LISTEN = { capture: true, passive: true };
+  let xrayObserver = null;
+
   function xrayListeners(on) {
     const method = on ? 'addEventListener' : 'removeEventListener';
     window[method]('scroll', positionXray, XRAY_LISTEN);
     window[method]('resize', positionXray, XRAY_LISTEN);
+
+    // scroll/resize alone miss the common case: Angular re-renders (@if đóng/mở,
+    // đổi route) move or remove controls without firing either event, leaving
+    // labels frozen at their last position. Watch the DOM itself instead.
+    if (!on) {
+      xrayObserver?.disconnect();
+      xrayObserver = null;
+      return;
+    }
+    if (xrayObserver) return;
+    // positionXray() coalesces into one rAF, so a burst of mutations costs one pass.
+    xrayObserver = new MutationObserver(positionXray);
+    xrayObserver.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'hidden'],
+    });
   }
 
   function toggleXray(force) {
