@@ -1,0 +1,733 @@
+/**
+ * NG Signal Form Inspector — MAIN world content script.
+ *
+ * Uses Angular's global debug API (`window.ng`, available in development builds)
+ * to find Signal Forms `FieldTree` roots and walk them into a flat list of
+ * field paths + live state. Works for fields that are NOT currently rendered
+ * (hidden tabs, @if branches), which a pure DOM scan can never see.
+ */
+(() => {
+  'use strict';
+
+  const NS = '__NG_SIGNAL_FORM_INSPECTOR__';
+  if (window[NS]) return;
+
+  const MAX_DEPTH = 10;
+  const MAX_NODES = 4000;
+  const MAX_ELEMENTS = 30000;
+
+  // ---------------------------------------------------------------- helpers
+
+  const safe = (fn, fallback = undefined) => {
+    try {
+      return fn();
+    } catch {
+      return fallback;
+    }
+  };
+
+  const isPlainObject = (v) =>
+    v !== null &&
+    typeof v === 'object' &&
+    !Array.isArray(v) &&
+    !(v instanceof Date) &&
+    !(v instanceof File) &&
+    !(v instanceof Blob) &&
+    !(v instanceof Node) &&
+    (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
+
+  /**
+   * Angular tags every FieldTree with a `Symbol('FIELD_TREE')` property set to
+   * true (see `isFieldTree` in @angular/forms/signals). The symbol is module
+   * private, so we match it by description — and fall back to duck-typing in
+   * case that internal detail changes.
+   */
+  function isFieldTree(v) {
+    if (typeof v !== 'function') return false;
+    for (const s of Object.getOwnPropertySymbols(v)) {
+      if (s.description === 'FIELD_TREE' && v[s] === true) return true;
+    }
+    // A FieldTree is a Proxy around a function whose `get` trap resolves every
+    // key to a child field, so the inherited Function members disappear. Every
+    // real function has callable `call`/`apply`; a FieldTree never does. (Do not
+    // test `length` — an array field legitimately exposes a numeric length.)
+    return typeof safe(() => v.call) !== 'function' && typeof safe(() => v.apply) !== 'function';
+  }
+
+  /**
+   * FieldState is the only thing in an Angular app that has BOTH a writable
+   * `value` signal and an `errors` signal — safe to duck-type on.
+   */
+  function readState(maybeTree, trusted = false) {
+    if (typeof maybeTree !== 'function') return null;
+    // Never blind-call an arbitrary component method: outside of a traversal we
+    // only invoke things that look like a FieldTree or an Angular signal.
+    if (!trusted && !isFieldTree(maybeTree) && !isNgSignal(maybeTree)) return null;
+    const st = safe(() => maybeTree());
+    return isFieldState(st) ? st : null;
+  }
+
+  const isNgSignal = (v) =>
+    typeof v === 'function' && Object.getOwnPropertySymbols(v).some((s) => s.description === 'SIGNAL');
+
+  function isFieldState(st) {
+    if (!st || typeof st !== 'object') return false;
+    const hasWritableValue = typeof st.value === 'function' && typeof st.value.set === 'function';
+    const hasErrors = typeof st.errors === 'function';
+    return hasWritableValue && hasErrors;
+  }
+
+  const sig = (st, key) => (typeof st[key] === 'function' ? safe(() => st[key]()) : undefined);
+
+  const fieldName = (st) => sig(st, 'name') ?? sig(st, 'keyInParent') ?? '';
+
+  /** v22 exposes the bound DOM element(s) directly on the field state. */
+  const boundBindings = (st) => sig(st, 'formFieldBindings') || [];
+  const boundElement = (st) => boundBindings(st)[0]?.element ?? null;
+  const focusField = (st) => {
+    const b = boundBindings(st)[0];
+    if (b && typeof b.focus === 'function') safe(() => b.focus());
+    else safe(() => st.focusBoundControl?.()); // older experimental releases
+  };
+
+  function describeValue(v) {
+    if (v === null) return 'null';
+    if (v === undefined) return 'undefined';
+    if (Array.isArray(v)) return `Array(${v.length})`;
+    if (v instanceof Date) return v.toISOString();
+    if (typeof v === 'object') return '{…}';
+    if (typeof v === 'string') return v.length > 60 ? JSON.stringify(v.slice(0, 60) + '…') : JSON.stringify(v);
+    return String(v);
+  }
+
+  function tsTypeOf(v) {
+    if (typeof v === 'string') return 'string';
+    if (typeof v === 'number') return 'number';
+    if (typeof v === 'boolean') return 'boolean';
+    if (v instanceof Date) return 'Date';
+    if (v === null || v === undefined) return 'unknown';
+    return 'unknown';
+  }
+
+  // ------------------------------------------------- single pass over the DOM
+
+  /**
+   * Walks every element once and collects:
+   *  - component instances (candidates that may own a form)
+   *  - elements bound to a field via the FormField/Control directive
+   */
+  function scanDom() {
+    const ng = window.ng;
+    const components = [];
+    const boundByName = new Map(); // field name -> element
+    const boundStates = []; // { state, tree, el } for fields we can only see via the DOM
+
+    if (!ng || typeof ng.getComponent !== 'function') {
+      return { components, boundByName, boundStates, ngAvailable: false };
+    }
+
+    const all = document.querySelectorAll('*');
+    const limit = Math.min(all.length, MAX_ELEMENTS);
+
+    for (let i = 0; i < limit; i++) {
+      const el = all[i];
+
+      const cmp = safe(() => ng.getComponent(el));
+      if (cmp) components.push({ instance: cmp, el });
+
+      const dirs = safe(() => ng.getDirectives(el), null);
+      if (!dirs || !dirs.length) continue;
+
+      for (const d of dirs) {
+        // v22 FormField: class property `field` (public name [formField]) plus a
+        // `state` signal. Earlier experimental releases used [control].
+        let st = safe(() => (typeof d.state === 'function' ? d.state() : null));
+        if (!isFieldState(st)) st = null;
+        const tree =
+          (st && st.fieldTree) ||
+          safe(() => (typeof d.field === 'function' ? d.field() : null)) ||
+          safe(() => (typeof d.formField === 'function' ? d.formField() : null)) ||
+          safe(() => (typeof d.control === 'function' ? d.control() : null));
+        st = st || readState(tree);
+        if (!st) continue;
+        const name = fieldName(st);
+        if (name && !boundByName.has(name)) boundByName.set(name, el);
+        boundStates.push({ state: st, tree, el, name });
+      }
+    }
+
+    return { components, boundByName, boundStates, ngAvailable: true };
+  }
+
+  // ------------------------------------------------------- root form discovery
+
+  const SKIP_KEYS = /^(?:__|ɵ|_ng|nativeElement$|destroyRef$|injector$)/;
+
+  function scanInstanceForRoots(instance, label, out, depth = 0) {
+    let keys;
+    try {
+      keys = Object.keys(instance);
+    } catch {
+      return;
+    }
+    for (const k of keys) {
+      if (SKIP_KEYS.test(k)) continue;
+      let v;
+      try {
+        v = instance[k];
+      } catch {
+        continue;
+      }
+      if (readState(v)) {
+        out.push({ label: `${label}.${k}`, tree: v });
+        continue;
+      }
+      // One level into plain holders like `this.vm.form` or `this.store.form`.
+      if (depth < 1 && v && typeof v === 'object' && !(v instanceof Node) && !Array.isArray(v)) {
+        scanInstanceForRoots(v, `${label}.${k}`, out, depth + 1);
+      }
+    }
+  }
+
+  function findRoots(components) {
+    const found = [];
+    const seenStates = new Set();
+    for (const { instance, el } of components) {
+      const label = instance?.constructor?.name || el.tagName.toLowerCase();
+      const local = [];
+      scanInstanceForRoots(instance, label, local);
+      for (const r of local) {
+        const st = readState(r.tree);
+        if (!st || seenStates.has(st)) continue;
+        seenStates.add(st);
+        found.push({ ...r, state: st, host: el });
+      }
+    }
+    return { roots: found, seenStates };
+  }
+
+  // ------------------------------------------------------------- traversal
+
+  function traverse(tree, path, ctx, depth, parent) {
+    if (ctx.nodes.length >= MAX_NODES) return null;
+    // Children come from a known field's own value shape, so calling them is safe.
+    const st = readState(tree, depth > 0);
+    if (!st) return null;
+    if (ctx.visited.has(st)) return null;
+    ctx.visited.add(st);
+
+    const value = safe(() => st.value());
+    const isArray = Array.isArray(value);
+    const isObj = isPlainObject(value);
+    const kind = isArray ? 'array' : isObj ? 'object' : 'leaf';
+
+    const name = fieldName(st);
+    const el = boundElement(st) || ctx.boundByName.get(name) || null;
+
+    const node = {
+      path,
+      name,
+      key: sig(st, 'keyInParent'),
+      kind,
+      depth,
+      valueText: describeValue(value),
+      tsType: kind === 'leaf' ? tsTypeOf(value) : kind,
+      required: sig(st, 'required'),
+      disabled: sig(st, 'disabled'),
+      readonly: sig(st, 'readonly'),
+      hidden: sig(st, 'hidden'),
+      touched: sig(st, 'touched'),
+      dirty: sig(st, 'dirty'),
+      valid: sig(st, 'valid'),
+      pending: sig(st, 'pending'),
+      errors: (sig(st, 'errors') || []).map((e) => e?.kind ?? e?.message ?? String(e)),
+      rendered: !!el,
+      children: [],
+      _state: st,
+      _tree: tree,
+      _el: el,
+    };
+
+    ctx.nodes.push(node);
+    if (parent) parent.children.push(node);
+    if (depth >= MAX_DEPTH) return node;
+
+    if (isArray) {
+      for (let i = 0; i < value.length; i++) {
+        traverse(tree[i], `${path}[${i}]`, ctx, depth + 1, node);
+      }
+    } else if (isObj) {
+      for (const k of Object.keys(value)) {
+        traverse(tree[k], path ? `${path}.${k}` : k, ctx, depth + 1, node);
+      }
+    }
+    return node;
+  }
+
+  function scan() {
+    const { components, boundByName, boundStates, ngAvailable } = scanDom();
+    if (!ngAvailable) {
+      return { ngAvailable: false, forms: [], nodes: [], orphans: [] };
+    }
+
+    const { roots } = findRoots(components);
+    const ctx = { nodes: [], visited: new Set(), boundByName };
+    const forms = [];
+
+    for (const r of roots) {
+      const before = ctx.nodes.length;
+      const rootNode = traverse(r.tree, '', ctx, 0, null);
+      if (!rootNode) continue;
+      rootNode.path = r.label.split('.').pop() || 'form';
+      // Re-path descendants now that the root has a display name.
+      relabel(rootNode, rootNode.path);
+      forms.push({ label: r.label, root: rootNode, count: ctx.nodes.length - before });
+    }
+
+    // Bound fields not reachable from a discovered root (form lives in a service,
+    // is created inline in the template, etc.) — list them standalone.
+    const orphans = [];
+    for (const b of boundStates) {
+      if (ctx.visited.has(b.state)) continue;
+      ctx.visited.add(b.state);
+      const value = safe(() => b.state.value());
+      orphans.push({
+        path: b.name || '(unknown)',
+        name: b.name,
+        kind: 'leaf',
+        depth: 0,
+        valueText: describeValue(value),
+        tsType: tsTypeOf(value),
+        required: sig(b.state, 'required'),
+        disabled: sig(b.state, 'disabled'),
+        hidden: sig(b.state, 'hidden'),
+        touched: sig(b.state, 'touched'),
+        dirty: sig(b.state, 'dirty'),
+        valid: sig(b.state, 'valid'),
+        errors: (sig(b.state, 'errors') || []).map((e) => e?.kind ?? String(e)),
+        rendered: true,
+        children: [],
+        _state: b.state,
+        _tree: b.tree,
+        _el: b.el || boundElement(b.state),
+      });
+    }
+
+    return { ngAvailable: true, forms, nodes: ctx.nodes.concat(orphans), orphans };
+  }
+
+  function relabel(node, prefix) {
+    node.path = prefix;
+    for (const c of node.children) {
+      const childPath = node.kind === 'array' ? `${prefix}[${c.key}]` : `${prefix}.${c.key}`;
+      relabel(c, childPath);
+    }
+  }
+
+  // ------------------------------------------------------------- exporters
+
+  const leaves = (nodes) => nodes.filter((n) => n.kind === 'leaf');
+
+  function toPathList(nodes) {
+    return leaves(nodes)
+      .map((n) => n.path)
+      .join('\n');
+  }
+
+  function toJson(nodes) {
+    return JSON.stringify(
+      nodes.map((n) => ({
+        path: n.path,
+        name: n.name,
+        kind: n.kind,
+        type: n.tsType,
+        value: n.valueText,
+        required: n.required,
+        disabled: n.disabled,
+        hidden: n.hidden,
+        valid: n.valid,
+        errors: n.errors,
+        rendered: n.rendered,
+      })),
+      null,
+      2
+    );
+  }
+
+  function toTsInterface(form) {
+    const lines = [];
+    const emit = (node, indent) => {
+      const pad = '  '.repeat(indent);
+      for (const c of node.children) {
+        const key = typeof c.key === 'number' ? null : c.key;
+        if (key === null) continue; // array items are described by the parent
+        if (c.kind === 'object') {
+          lines.push(`${pad}${key}: {`);
+          emit(c, indent + 1);
+          lines.push(`${pad}};`);
+        } else if (c.kind === 'array') {
+          const first = c.children[0];
+          if (first && first.kind === 'object') {
+            lines.push(`${pad}${key}: Array<{`);
+            emit(first, indent + 1);
+            lines.push(`${pad}}>;`);
+          } else {
+            lines.push(`${pad}${key}: ${first ? first.tsType : 'unknown'}[];`);
+          }
+        } else {
+          lines.push(`${pad}${key}: ${c.tsType};`);
+        }
+      }
+    };
+    const name = (form.label.split('.').pop() || 'Form').replace(/^./, (c) => c.toUpperCase());
+    lines.push(`export interface ${name}Model {`);
+    emit(form.root, 1);
+    lines.push('}');
+    return lines.join('\n');
+  }
+
+  // ------------------------------------------------------------- auto-fill
+
+  function fakeValue(node) {
+    const st = node._state;
+    const el = node._el;
+    const current = safe(() => st.value());
+    const min = sig(st, 'min');
+    const max = sig(st, 'max');
+    const minLength = sig(st, 'minLength');
+    const maxLength = sig(st, 'maxLength');
+    const pattern = sig(st, 'pattern');
+    const label = String(node.key ?? node.name ?? 'field');
+
+    if (typeof current === 'boolean') return true;
+
+    if (typeof current === 'number') {
+      let n = typeof min === 'number' ? min : 1;
+      if (typeof max === 'number' && n > max) n = max;
+      return n;
+    }
+
+    if (current instanceof Date) return new Date();
+
+    if (el && el.tagName === 'SELECT') {
+      const opt = Array.from(el.options).find((o) => o.value !== '' && !o.disabled);
+      return opt ? opt.value : current;
+    }
+
+    // Anything with a regex constraint is skipped — we would just create errors.
+    if (pattern && (Array.isArray(pattern) ? pattern.length : true) && !/mail|phone|tel/i.test(label)) {
+      return undefined;
+    }
+
+    const type = (el && el.getAttribute && el.getAttribute('type')) || '';
+    if (type === 'email' || /mail/i.test(label)) return 'test.user@example.com';
+    if (type === 'tel' || /phone|tel|mobile/i.test(label)) return '0901234567';
+    if (type === 'url' || /url|website|link/i.test(label)) return 'https://example.com';
+    if (type === 'date') return '2026-08-18';
+    if (type === 'time') return '09:30';
+    if (type === 'datetime-local') return '2026-08-18T09:30';
+    if (type === 'color') return '#3366ff';
+    if (type === 'password') return 'Passw0rd!23';
+    if (type === 'number') return String(typeof min === 'number' ? min : 1);
+
+    if (typeof current === 'string' || current === '' || current == null) {
+      let s = `${label} test`;
+      if (typeof minLength === 'number') while (s.length < minLength) s += 'x';
+      if (typeof maxLength === 'number' && s.length > maxLength) s = s.slice(0, maxLength);
+      return s;
+    }
+    return undefined;
+  }
+
+  function autoFill(nodes) {
+    let filled = 0;
+    let skipped = 0;
+    for (const n of leaves(nodes)) {
+      if (n.disabled || n.readonly || n.hidden) {
+        skipped++;
+        continue;
+      }
+      const v = fakeValue(n);
+      if (v === undefined) {
+        skipped++;
+        continue;
+      }
+      const ok = safe(() => {
+        n._state.value.set(v);
+        n._state.markAsDirty?.();
+        return true;
+      }, false);
+      ok ? filled++ : skipped++;
+    }
+    return { filled, skipped };
+  }
+
+  // ------------------------------------------------------------------- UI
+
+  const CSS = `
+  :host { all: initial; }
+  .panel {
+    position: fixed; top: 12px; right: 12px; width: 460px; max-height: calc(100vh - 24px);
+    display: flex; flex-direction: column; z-index: 2147483647;
+    font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #e7e9ee; background: #14161b; border: 1px solid #2b2f3a; border-radius: 10px;
+    box-shadow: 0 12px 40px rgba(0,0,0,.45); overflow: hidden;
+  }
+  header { display:flex; align-items:center; gap:8px; padding:8px 10px; background:#1b1e26; border-bottom:1px solid #2b2f3a; cursor: move; }
+  header .title { font-weight: 600; font-size: 12px; letter-spacing:.02em; white-space:nowrap; }
+  header .count { color:#8b93a7; font-size:11px; white-space:nowrap; }
+  header .spacer { flex:1; }
+  button { font: inherit; color:#e7e9ee; background:#252935; border:1px solid #333846; border-radius:6px; padding:3px 8px; cursor:pointer; }
+  button:hover { background:#2f3442; }
+  button.primary { background:#2b5cff; border-color:#2b5cff; }
+  button.primary:hover { background:#3f6bff; }
+  .toolbar { display:flex; flex-wrap:wrap; gap:6px; padding:8px 10px; border-bottom:1px solid #2b2f3a; }
+  input[type=search] { flex:1; min-width:140px; font:inherit; color:#e7e9ee; background:#0f1116; border:1px solid #333846; border-radius:6px; padding:4px 8px; }
+  .filters { display:flex; gap:6px; padding:0 10px 8px; }
+  .chip { font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid #333846; background:#1b1e26; cursor:pointer; color:#9aa3b8; }
+  .chip.on { background:#2b5cff22; border-color:#2b5cff; color:#b9c8ff; }
+  .list { overflow:auto; flex:1; }
+  .row { display:flex; align-items:baseline; gap:6px; padding:3px 10px; border-bottom:1px solid #1c1f27; cursor:pointer; }
+  .row:hover { background:#1b1e26; }
+  .row.group { color:#7f879b; }
+  .path { white-space:nowrap; }
+  .path .seg { color:#e7e9ee; }
+  .path .dim { color:#6b7285; }
+  .val { color:#8fbf7f; margin-left:auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:160px; }
+  .badge { font-size:10px; padding:0 5px; border-radius:4px; border:1px solid transparent; }
+  .b-req { color:#ffd479; border-color:#5a4a1e; }
+  .b-err { color:#ff8a8a; border-color:#5a2020; background:#3a1414; }
+  .b-off { color:#7f879b; border-color:#333846; }
+  .b-ghost { color:#9a7fff; border-color:#3a2f5a; }
+  .empty { padding:20px 12px; color:#8b93a7; }
+  .empty code { color:#ffd479; }
+  footer { padding:6px 10px; border-top:1px solid #2b2f3a; color:#6f778c; font-size:11px; }
+  .hl { position:fixed; z-index:2147483646; border:2px solid #2b5cff; background:#2b5cff22; border-radius:3px; pointer-events:none; transition:all .12s ease; }
+  `;
+
+  const state = {
+    open: false,
+    result: null,
+    query: '',
+    filter: 'all', // all | invalid | ghost | required
+    host: null,
+    shadow: null,
+  };
+
+  function ensureHost() {
+    if (state.host && document.documentElement.contains(state.host)) return state.shadow;
+    const host = document.createElement('div');
+    host.id = 'ng-signal-form-inspector';
+    host.style.cssText = 'all:initial;position:fixed;top:0;left:0;width:0;height:0;z-index:2147483647;';
+    document.documentElement.appendChild(host);
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = CSS;
+    shadow.appendChild(style);
+    state.host = host;
+    state.shadow = shadow;
+    return shadow;
+  }
+
+  function visibleNodes() {
+    if (!state.result) return [];
+    let list = state.result.nodes;
+    if (state.filter === 'invalid') list = list.filter((n) => n.errors?.length || n.valid === false);
+    if (state.filter === 'ghost') list = list.filter((n) => n.kind === 'leaf' && !n.rendered);
+    if (state.filter === 'required') list = list.filter((n) => n.required);
+    if (state.query) {
+      const q = state.query.toLowerCase();
+      list = list.filter((n) => n.path.toLowerCase().includes(q) || String(n.name).toLowerCase().includes(q));
+    }
+    return list;
+  }
+
+  let highlightEl = null;
+  function highlight(el) {
+    const shadow = ensureHost();
+    if (!highlightEl) {
+      highlightEl = document.createElement('div');
+      highlightEl.className = 'hl';
+      shadow.appendChild(highlightEl);
+    }
+    if (!el) {
+      highlightEl.style.display = 'none';
+      return;
+    }
+    const r = el.getBoundingClientRect();
+    Object.assign(highlightEl.style, {
+      display: 'block',
+      top: `${r.top - 2}px`,
+      left: `${r.left - 2}px`,
+      width: `${r.width}px`,
+      height: `${r.height}px`,
+    });
+    clearTimeout(highlight._t);
+    highlight._t = setTimeout(() => (highlightEl.style.display = 'none'), 2500);
+  }
+
+  async function copy(text, btn) {
+    const ok = await navigator.clipboard.writeText(text).then(() => true).catch(() => false);
+    if (btn) {
+      const old = btn.textContent;
+      btn.textContent = ok ? '✓ copied' : '✗ failed';
+      setTimeout(() => (btn.textContent = old), 1200);
+    }
+  }
+
+  function render() {
+    const shadow = ensureHost();
+    let panel = shadow.querySelector('.panel');
+    if (!state.open) {
+      if (panel) panel.remove();
+      highlight(null);
+      return;
+    }
+    if (!panel) {
+      panel = document.createElement('div');
+      panel.className = 'panel';
+      shadow.appendChild(panel);
+    }
+
+    const res = state.result;
+    if (res && !res.ngAvailable) {
+      panel.innerHTML = `
+        <header><span class="title">NG Signal Form Inspector</span><span class="spacer"></span><button data-act="close">✕</button></header>
+        <div class="empty">
+          <p><code>window.ng</code> không có trên trang này.</p>
+          <p>Angular xoá debug API ở production build. Hãy chạy <code>ng serve</code> hoặc build với <code>optimization: false</code> / <code>NG_BUILD_OPTIMIZE_CHUNKS=0</code>, hoặc dùng hướng B (directive gắn <code>data-field</code>).</p>
+        </div>`;
+      panel.querySelector('[data-act=close]').onclick = () => toggle(false);
+      return;
+    }
+
+    const nodes = visibleNodes();
+    const total = res ? res.nodes.filter((n) => n.kind === 'leaf').length : 0;
+    const invalid = res ? res.nodes.filter((n) => n.errors?.length).length : 0;
+    const ghosts = res ? res.nodes.filter((n) => n.kind === 'leaf' && !n.rendered).length : 0;
+
+    panel.innerHTML = `
+      <header>
+        <span class="title">Signal Form Inspector</span>
+        <span class="count">${total} fields · ${invalid} lỗi · ${ghosts} ẩn</span>
+        <span class="spacer"></span>
+        <button data-act="rescan">↻</button>
+        <button data-act="close">✕</button>
+      </header>
+      <div class="toolbar">
+        <input type="search" placeholder="lọc theo path…" value="${state.query.replace(/"/g, '&quot;')}">
+        <button data-act="copy-paths">paths</button>
+        <button data-act="copy-json">JSON</button>
+        <button data-act="copy-ts">TS</button>
+        <button class="primary" data-act="fill">auto-fill</button>
+      </div>
+      <div class="filters">
+        ${['all', 'invalid', 'ghost', 'required']
+          .map(
+            (f) =>
+              `<span class="chip ${state.filter === f ? 'on' : ''}" data-filter="${f}">${
+                { all: 'tất cả', invalid: 'đang lỗi', ghost: 'chưa render', required: 'required' }[f]
+              }</span>`
+          )
+          .join('')}
+      </div>
+      <div class="list"></div>
+      <footer>${res ? res.forms.length : 0} form root${res && res.orphans.length ? ` · ${res.orphans.length} field rời` : ''} · click 1 dòng để focus</footer>
+    `;
+
+    const list = panel.querySelector('.list');
+    if (!nodes.length) {
+      list.innerHTML = `<div class="empty">Không tìm thấy field nào. Thử bấm ↻ sau khi form đã render, hoặc kiểm tra form có nằm trong component instance không.</div>`;
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const n of nodes) {
+        const row = document.createElement('div');
+        row.className = 'row' + (n.kind !== 'leaf' ? ' group' : '');
+        const badges = [
+          n.required ? '<span class="badge b-req">req</span>' : '',
+          n.errors?.length ? `<span class="badge b-err">${n.errors.join(',')}</span>` : '',
+          n.disabled ? '<span class="badge b-off">disabled</span>' : '',
+          n.hidden ? '<span class="badge b-off">hidden</span>' : '',
+          n.kind === 'leaf' && !n.rendered ? '<span class="badge b-ghost">ghost</span>' : '',
+        ].join('');
+        row.innerHTML = `<span class="path" style="padding-left:${n.depth * 10}px">${
+          n.kind === 'leaf' ? '' : '▾ '
+        }${n.path}</span>${badges}<span class="val">${
+          n.kind === 'leaf' ? n.valueText.replace(/</g, '&lt;') : ''
+        }</span>`;
+        row.onclick = () => {
+          if (n._el) {
+            n._el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+            setTimeout(() => highlight(n._el), 250);
+            focusField(n._state);
+          }
+          console.log('[ngfi]', n.path, { state: n._state, tree: n._tree, el: n._el });
+        };
+        frag.appendChild(row);
+      }
+      list.appendChild(frag);
+    }
+
+    const search = panel.querySelector('input[type=search]');
+    search.oninput = (e) => {
+      state.query = e.target.value;
+      render();
+      panel.querySelector('input[type=search]').focus();
+    };
+    panel.querySelectorAll('[data-filter]').forEach((c) => {
+      c.onclick = () => {
+        state.filter = c.dataset.filter;
+        render();
+      };
+    });
+    panel.querySelector('[data-act=close]').onclick = () => toggle(false);
+    panel.querySelector('[data-act=rescan]').onclick = () => {
+      state.result = scan();
+      render();
+    };
+    panel.querySelector('[data-act=copy-paths]').onclick = (e) => copy(toPathList(res.nodes), e.target);
+    panel.querySelector('[data-act=copy-json]').onclick = (e) => copy(toJson(res.nodes), e.target);
+    panel.querySelector('[data-act=copy-ts]').onclick = (e) =>
+      copy(res.forms.map(toTsInterface).join('\n\n') || '// no form root found', e.target);
+    panel.querySelector('[data-act=fill]').onclick = (e) => {
+      const { filled, skipped } = autoFill(res.nodes);
+      e.target.textContent = `${filled} filled / ${skipped} skip`;
+      setTimeout(() => {
+        state.result = scan();
+        render();
+      }, 300);
+    };
+  }
+
+  function toggle(force) {
+    state.open = force === undefined ? !state.open : force;
+    if (state.open) state.result = scan();
+    render();
+  }
+
+  // ------------------------------------------------------------ public API
+
+  window[NS] = {
+    scan: () => {
+      const r = scan();
+      console.table(
+        r.nodes
+          .filter((n) => n.kind === 'leaf')
+          .map((n) => ({ path: n.path, value: n.valueText, required: n.required, errors: n.errors.join(','), rendered: n.rendered }))
+      );
+      return r;
+    },
+    paths: () => toPathList(scan().nodes).split('\n'),
+    ts: () => scan().forms.map(toTsInterface).join('\n\n'),
+    json: () => toJson(scan().nodes),
+    fill: () => autoFill(scan().nodes),
+    toggle,
+  };
+
+  window.addEventListener('message', (e) => {
+    if (e.source !== window || !e.data || e.data.source !== 'ngfi-cmd') return;
+    if (e.data.type === 'TOGGLE') toggle();
+  });
+
+  console.info('[ngfi] NG Signal Form Inspector ready — Alt+Shift+F, or window.%s.scan()', NS);
+})();

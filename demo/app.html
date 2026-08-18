@@ -1,0 +1,45 @@
+<h1>Signal Forms demo</h1>
+
+<fieldset>
+  <legend>Profile</legend>
+  <label>First name <input [formField]="f.profile.firstName" /></label>
+  <label>Last name <input [formField]="f.profile.lastName" /></label>
+  <label>Email <input type="email" [formField]="f.profile.email" /></label>
+  <label>Age <input type="number" [formField]="f.profile.age" /></label>
+</fieldset>
+
+<button type="button" (click)="toggle()">Toggle advanced</button>
+
+@if (showAdvanced()) {
+  <fieldset>
+    <legend>Address (chỉ render khi mở)</legend>
+    <label>Street <input [formField]="f.address.street" /></label>
+    <label>City <input [formField]="f.address.city" /></label>
+    <label>Zip <input [formField]="f.address.zip" /></label>
+    <label>Country
+      <select [formField]="f.address.country">
+        <option value="">--</option>
+        <option value="VN">Vietnam</option>
+        <option value="US">US</option>
+      </select>
+    </label>
+  </fieldset>
+}
+
+<fieldset>
+  <legend>Preferences</legend>
+  <label>Newsletter <input type="checkbox" [formField]="f.prefs.newsletter" /></label>
+  <label>Theme <input [formField]="f.prefs.theme" /></label>
+</fieldset>
+
+<fieldset>
+  <legend>Items</legend>
+  @for (item of f.items; track $index) {
+    <div>
+      <input [formField]="item.sku" placeholder="sku" />
+      <input type="number" [formField]="item.qty" />
+    </div>
+  }
+</fieldset>
+
+<p>valid: {{ f().valid() }} — errors: {{ f().errorSummary().length }}</p>
