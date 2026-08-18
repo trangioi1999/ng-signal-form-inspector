@@ -18,6 +18,12 @@
 
   // ---------------------------------------------------------------- helpers
 
+  /** Angular's dev-only global debug API, or null on production builds. */
+  const ngDebugApi = () => {
+    const ng = window.ng;
+    return ng && typeof ng.getComponent === 'function' ? ng : null;
+  };
+
   const safe = (fn, fallback = undefined) => {
     try {
       return fn();
@@ -117,12 +123,12 @@
    *  - elements bound to a field via the FormField/Control directive
    */
   function scanDom() {
-    const ng = window.ng;
+    const ng = ngDebugApi();
     const components = [];
     const boundByName = new Map(); // field name -> element
     const boundStates = []; // { state, tree, el } for fields we can only see via the DOM
 
-    if (!ng || typeof ng.getComponent !== 'function') {
+    if (!ng) {
       return { components, boundByName, boundStates, ngAvailable: false };
     }
 
@@ -503,13 +509,39 @@
   .empty code { color:#ffd479; }
   footer { padding:6px 10px; border-top:1px solid #2b2f3a; color:#6f778c; font-size:11px; }
   .hl { position:fixed; z-index:2147483646; border:2px solid #2b5cff; background:#2b5cff22; border-radius:3px; pointer-events:none; transition:all .12s ease; }
+
+  /* floating launcher: click to toggle the x-ray labels */
+  .launcher {
+    position:fixed; right:14px; bottom:14px; z-index:2147483647;
+    display:flex; align-items:center; gap:7px; padding:7px 11px;
+    font: 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color:#e7e9ee; background:#14161b; border:1px solid #2b2f3a; border-radius:999px;
+    box-shadow:0 6px 20px rgba(0,0,0,.4); cursor:pointer; user-select:none;
+  }
+  .launcher:hover { background:#1b1e26; }
+  .launcher.on { background:#16203a; border-color:#2b5cff; color:#b9c8ff; }
+  .launcher .dot { width:7px; height:7px; border-radius:50%; background:#4b5162; }
+  .launcher.on .dot { background:#2b5cff; box-shadow:0 0 0 3px #2b5cff33; }
+  .launcher .err { color:#ff8a8a; }
+
+  /* one label per rendered leaf field, drawn just below its control */
+  .xray-label {
+    position:fixed; z-index:2147483645; pointer-events:none; display:none;
+    font: 10px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color:#cdd6ff; background:#141a2eee; border:1px solid #2b5cff88; border-radius:4px;
+    padding:1px 5px; white-space:nowrap; max-width:50vw; overflow:hidden; text-overflow:ellipsis;
+  }
+  .xray-label.err { color:#ffd4d4; background:#3a1414ee; border-color:#ff8a8a88; }
+  .xray-label.off { opacity:.55; }
   `;
 
   const state = {
     open: false,
+    xray: false,
     result: null,
     query: '',
     filter: 'all', // all | invalid | ghost | required
+    xrayItems: [], // { el, label } pairs kept in sync with the page on scroll/resize
     host: null,
     shadow: null,
   };
@@ -564,6 +596,153 @@
     });
     clearTimeout(highlight._t);
     highlight._t = setTimeout(() => (highlightEl.style.display = 'none'), 2500);
+  }
+
+  // ------------------------------------------------------- x-ray field labels
+
+  const XRAY_MAX = 300;
+
+  function clearXray() {
+    for (const it of state.xrayItems) it.label.remove();
+    state.xrayItems = [];
+  }
+
+  /** Rebuilds one label per rendered leaf field, then positions them. */
+  function drawXray() {
+    const shadow = ensureHost();
+    clearXray();
+    if (!state.xray) return;
+
+    const res = state.result;
+    const targets = res && res.ngAvailable
+      ? res.nodes.filter((n) => n.kind === 'leaf' && n._el && n._el.isConnected).slice(0, XRAY_MAX)
+      : [];
+
+    const frag = document.createDocumentFragment();
+    for (const n of targets) {
+      const label = document.createElement('div');
+      label.className =
+        'xray-label' + (n.errors?.length ? ' err' : '') + (n.disabled || n.hidden ? ' off' : '');
+      // textContent, never innerHTML: error text comes from app code.
+      label.textContent =
+        n.path + (n.required ? ' *' : '') + (n.errors?.length ? ` — ${n.errors.join(',')}` : '');
+      frag.appendChild(label);
+      state.xrayItems.push({ el: n._el, label });
+    }
+    shadow.appendChild(frag);
+    positionXray();
+  }
+
+  const overlaps = (a, b) =>
+    a.left < b.left + b.w && a.left + a.w > b.left && a.top < b.top + b.h && a.top + a.h > b.top;
+
+  let xrayFrame = 0;
+  function positionXray() {
+    if (xrayFrame || !state.xrayItems.length) return;
+    xrayFrame = requestAnimationFrame(() => {
+      xrayFrame = 0;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const placed = [];
+
+      for (const { el, label } of state.xrayItems) {
+        const r = el.isConnected ? el.getBoundingClientRect() : null;
+        const offscreen =
+          !r || (!r.width && !r.height) || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw;
+        if (offscreen) {
+          label.style.display = 'none';
+          continue;
+        }
+        label.style.display = 'block';
+
+        const box = {
+          left: Math.max(2, Math.min(r.left, vw - label.offsetWidth - 4)),
+          top: r.bottom + 2,
+          w: label.offsetWidth,
+          h: label.offsetHeight,
+        };
+        // Fields packed close together would stack labels on top of each other —
+        // nudge each one down until it clears the labels already placed.
+        for (let i = 0; i < 4 && placed.some((p) => overlaps(box, p)); i++) {
+          box.top += box.h + 2;
+        }
+        box.top = Math.min(box.top, vh - box.h - 2);
+        placed.push(box);
+
+        label.style.top = `${box.top}px`;
+        label.style.left = `${box.left}px`;
+      }
+    });
+  }
+
+  const XRAY_LISTEN = { capture: true, passive: true };
+  function xrayListeners(on) {
+    const method = on ? 'addEventListener' : 'removeEventListener';
+    window[method]('scroll', positionXray, XRAY_LISTEN);
+    window[method]('resize', positionXray, XRAY_LISTEN);
+  }
+
+  function toggleXray(force) {
+    const next = force === undefined ? !state.xray : !!force;
+    state.xray = next;
+    xrayListeners(next);
+    if (next) rescan();
+    else clearXray();
+    renderLauncher();
+    return next;
+  }
+
+  // ------------------------------------------------------------- launcher
+
+  function ensureLauncher() {
+    if (!ngDebugApi()) return null;
+    const shadow = ensureHost();
+    let el = shadow.querySelector('.launcher');
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'launcher';
+      el.innerHTML = '<span class="dot"></span><span class="txt">ngfi</span>';
+      el.addEventListener('click', () => toggleXray());
+      shadow.appendChild(el);
+    }
+    return el;
+  }
+
+  function renderLauncher() {
+    const el = ensureLauncher();
+    if (!el) return;
+    el.classList.toggle('on', state.xray);
+
+    const res = state.xray ? state.result : null;
+    if (!res || !res.ngAvailable) {
+      el.querySelector('.txt').textContent = 'ngfi';
+      el.querySelector('.err')?.remove();
+      el.title = 'NG Signal Form Inspector — click để hiện path của field (Alt+Shift+F: panel)';
+      return;
+    }
+
+    const leafs = res.nodes.filter((n) => n.kind === 'leaf');
+    const shown = state.xrayItems.length;
+    const errors = leafs.filter((n) => n.errors?.length).length;
+    const ghosts = leafs.filter((n) => !n.rendered).length;
+    const hidden = leafs.length - shown;
+
+    el.querySelector('.txt').textContent =
+      hidden > 0 ? `${shown}/${leafs.length} field` : `${shown} field`;
+    const err = el.querySelector('.err');
+    if (errors && !err) el.insertAdjacentHTML('beforeend', `<span class="err">${errors}⚠</span>`);
+    else if (errors) err.textContent = `${errors}⚠`;
+    else if (err) err.remove();
+
+    el.title = `${leafs.length} field · ${ghosts} chưa render · ${errors} lỗi — click để tắt`;
+  }
+
+  /** Single source of truth for "scan again and refresh whatever is on screen". */
+  function rescan() {
+    state.result = scan();
+    if (state.xray) drawXray();
+    renderLauncher();
+    return state.result;
   }
 
   async function copy(text, btn) {
@@ -682,7 +861,7 @@
     });
     panel.querySelector('[data-act=close]').onclick = () => toggle(false);
     panel.querySelector('[data-act=rescan]').onclick = () => {
-      state.result = scan();
+      rescan();
       render();
     };
     panel.querySelector('[data-act=copy-paths]').onclick = (e) => copy(toPathList(res.nodes), e.target);
@@ -693,7 +872,7 @@
       const { filled, skipped } = autoFill(res.nodes);
       e.target.textContent = `${filled} filled / ${skipped} skip`;
       setTimeout(() => {
-        state.result = scan();
+        rescan();
         render();
       }, 300);
     };
@@ -701,7 +880,7 @@
 
   function toggle(force) {
     state.open = force === undefined ? !state.open : force;
-    if (state.open) state.result = scan();
+    if (state.open) rescan();
     render();
   }
 
@@ -722,6 +901,7 @@
     json: () => toJson(scan().nodes),
     fill: () => autoFill(scan().nodes),
     toggle,
+    xray: toggleXray,
   };
 
   window.addEventListener('message', (e) => {
@@ -729,5 +909,18 @@
     if (e.data.type === 'TOGGLE') toggle();
   });
 
-  console.info('[ngfi] NG Signal Form Inspector ready — Alt+Shift+F, or window.%s.scan()', NS);
+  // The launcher can only exist once Angular has published `window.ng`, which may
+  // happen after document_idle on a slow bootstrap — poll briefly, then give up.
+  (function waitForAngular(tries = 20) {
+    if (ensureLauncher()) {
+      renderLauncher();
+      return;
+    }
+    if (tries > 0) setTimeout(() => waitForAngular(tries - 1), 500);
+  })();
+
+  console.info(
+    '[ngfi] NG Signal Form Inspector ready — badge ở góc phải dưới, Alt+Shift+F cho panel, hoặc window.%s.scan()',
+    NS
+  );
 })();

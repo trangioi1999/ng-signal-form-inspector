@@ -4,18 +4,26 @@ Chrome extension (MV3) để detect toàn bộ field của **Angular Signal Form
 
 Đã test thực tế với Angular **22.1.2** (`@angular/forms/signals`, directive `[formField]`).
 
+Hai cách dùng:
+
+- **x-ray** — badge nhỏ ở góc phải dưới, click 1 phát là dot-path của **mọi field đang render** hiện ngay dưới control của nó.
+- **panel** — `Alt+Shift+F` mở bảng đầy đủ: filter, copy paths/JSON/TS, auto-fill, và cả field **chưa render**.
+
+![X-ray](docs/xray.png)
+
 ![Panel](docs/panel.png)
 
 ## Cài đặt
 
 1. `chrome://extensions` → bật **Developer mode**
 2. **Load unpacked** → chọn thư mục này
-3. Mở app Angular (dev build), bấm **Alt+Shift+F** hoặc click icon extension
+3. Mở app Angular (dev build) → click badge **ngfi** ở góc phải dưới, hoặc bấm **Alt+Shift+F** cho panel
 
 ## Nó làm được gì
 
 | | |
 |---|---|
+| **x-ray 1 click** | Badge ở góc → path của mọi field hiện đè lên trang, ngay dưới control tương ứng; kèm `*` nếu required và tên lỗi nếu đang lỗi |
 | **Full path** | `f.profile.email`, `f.items[0].sku` — dựng từ chính cây FieldTree, không phải đoán từ DOM |
 | **Field chưa render** | Field trong `@if` / tab đang đóng vẫn hiện, gắn badge `ghost` — **DOM scan không bao giờ thấy** |
 | **State realtime** | `required`, `disabled`, `hidden`, `touched`, `dirty`, `errors` của từng field |
@@ -32,6 +40,7 @@ __NG_SIGNAL_FORM_INSPECTOR__.paths()  // ['f.profile.email', ...]
 __NG_SIGNAL_FORM_INSPECTOR__.ts()     // sinh interface TypeScript
 __NG_SIGNAL_FORM_INSPECTOR__.fill()   // auto-fill
 __NG_SIGNAL_FORM_INSPECTOR__.toggle() // bật/tắt panel
+__NG_SIGNAL_FORM_INSPECTOR__.xray()   // bật/tắt label path trên trang
 ```
 
 ## Cấu trúc repo
@@ -55,6 +64,14 @@ src/content/inspector.js   (MAIN world)        toàn bộ logic + panel UI (shad
 ```
 
 Content script phải chạy ở `world: "MAIN"` mới thấy `window.ng`; mà MAIN world lại không gọi được `chrome.*` → cần `src/content/bridge.js` ở ISOLATED world làm trung gian. Panel render trong shadow DOM nên không dính CSS của app.
+
+### x-ray hoạt động thế nào
+
+Badge chỉ được tạo khi trang có `window.ng` (poll tối đa 10s để đợi app bootstrap xong), nên tab thường không thấy gì. Click badge → quét lại → mỗi leaf field đang render sinh 1 label `position:fixed` trong shadow DOM, đặt ngay dưới `getBoundingClientRect()` của control.
+
+Label **không đụng vào DOM của app**: layout không xê dịch, Angular không re-render, và `pointer-events:none` nên vẫn click/gõ vào input bình thường. Label bám theo `scroll`/`resize` qua listener passive + `requestAnimationFrame`; field nào rời khỏi DOM hoặc ra ngoài viewport thì label tự ẩn. Field nằm sát nhau bị đè label thì label sau được đẩy xuống cho tới khi hết chạm (tối đa 4 nấc). Giới hạn 300 label / lần cho trang lớn — phần dư hiện ở badge dạng `10/14 field`.
+
+Badge và panel độc lập: bật cả hai cùng lúc cũng được, và mỗi lần panel quét lại (nút ↻ hoặc sau auto-fill) thì label cũng vẽ lại theo.
 
 ### Tìm form như thế nào
 
@@ -87,3 +104,4 @@ Test trên app Angular 22 với form lồng nhau + `applyEach` array + block `@i
 - 4 field trong `@if` đang đóng → `rendered=false`, vẫn đọc được `required` + `errors`
 - auto-fill: 13 filled / 1 skipped (đúng field `disabled`), form từ 6 lỗi về 0 lỗi
 - load thật bằng `--load-extension`, đường đi background → bridge → MAIN world hoạt động
+- x-ray: 10/14 label khi đóng `@if`, 14/14 sau khi mở, 0 cặp label chồng nhau, label bám đúng khi scroll (input 145→81px thì label 147→83px)
