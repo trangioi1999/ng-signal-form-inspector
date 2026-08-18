@@ -37,24 +37,24 @@ __NG_SIGNAL_FORM_INSPECTOR__.toggle() // bật/tắt panel
 ## Cấu trúc repo
 
 ```
-manifest.json    MV3 manifest (2 content script: MAIN + ISOLATED world)
-inspector.js     toàn bộ logic detect + panel UI
-bridge.js        relay message giữa extension và MAIN world
-background.js    service worker: toolbar click / phím tắt
-demo/            app Angular 22 mẫu để test (xem demo/README.md)
+manifest.json              MV3 manifest (2 content script: MAIN + ISOLATED world)
+src/service-worker.js      background: toolbar click / phím tắt → gửi message
+src/content/bridge.js      ISOLATED world: relay message vào page
+src/content/inspector.js   MAIN world: toàn bộ logic detect + panel UI
+demo/                      app Angular 22 mẫu để test (xem demo/README.md)
 ```
 
 ## Cách hoạt động
 
 ```
-background.js  (service worker)   click icon / Alt+Shift+F
+src/service-worker.js      (background)        click icon / Alt+Shift+F
       │  chrome.tabs.sendMessage
-bridge.js      (ISOLATED world)   không đụng được window.ng, chỉ relay
+src/content/bridge.js      (ISOLATED world)    không đụng được window.ng, chỉ relay
       │  window.postMessage
-inspector.js   (MAIN world)       toàn bộ logic + panel UI (shadow DOM)
+src/content/inspector.js   (MAIN world)        toàn bộ logic + panel UI (shadow DOM)
 ```
 
-Content script phải chạy ở `world: "MAIN"` mới thấy `window.ng`; mà MAIN world lại không gọi được `chrome.*` → cần `bridge.js` ở ISOLATED world làm trung gian. Panel render trong shadow DOM nên không dính CSS của app.
+Content script phải chạy ở `world: "MAIN"` mới thấy `window.ng`; mà MAIN world lại không gọi được `chrome.*` → cần `src/content/bridge.js` ở ISOLATED world làm trung gian. Panel render trong shadow DOM nên không dính CSS của app.
 
 ### Tìm form như thế nào
 
@@ -77,7 +77,7 @@ Content script phải chạy ở `world: "MAIN"` mới thấy `window.ng`; mà M
 - Chỉ quét frame chính (`all_frames: false`) — sửa trong `manifest.json` nếu app dùng iframe.
 - `matches: ["<all_urls>"]` cho tiện; nên đổi thành `["http://localhost:*/*", "https://*.your-company.dev/*"]` để đỡ chạy trên mọi tab.
 - Component tạo form trong constructor local variable (không gán vào property) sẽ không tìm được root → chỉ list được các field đang render.
-- API Signal Forms còn mới; toàn bộ chỗ chạm vào Angular internals nằm trong ~40 dòng đầu `inspector.js` (`isFieldTree`, `readState`, `boundElement`, `focusField`) — đổi version chỉ cần sửa ở đó.
+- API Signal Forms còn mới; toàn bộ chỗ chạm vào Angular internals nằm trong ~40 dòng đầu `src/content/inspector.js` (`isFieldTree`, `readState`, `boundElement`, `focusField`) — đổi version chỉ cần sửa ở đó.
 
 ## Đã verify
 
