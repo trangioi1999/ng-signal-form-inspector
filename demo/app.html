@@ -43,3 +43,59 @@
 </fieldset>
 
 <p>valid: {{ f().valid() }} — errors: {{ f().errorSummary().length }}</p>
+
+<h2>Reactive forms</h2>
+
+<form [formGroup]="rf">
+  <fieldset formGroupName="account">
+    <legend>Account</legend>
+    <label>Username <input formControlName="username" required /></label>
+    <label>Email <input type="email" formControlName="email" required /></label>
+
+    <label>Plan
+      <select formControlName="plan">
+        <option value="">--</option>
+        <option value="free">Free</option>
+        <option value="pro">Pro</option>
+        <option value="team">Team</option>
+      </select>
+    </label>
+
+    <label>Tags (multi)
+      <select formControlName="tags" multiple>
+        <option value="red">red</option>
+        <option value="green">green</option>
+        <option value="blue">blue</option>
+      </select>
+    </label>
+
+    <fieldset>
+      <legend>Billing (radio)</legend>
+      <label><input type="radio" formControlName="billing" name="billing" value="monthly" /> Monthly</label>
+      <label><input type="radio" formControlName="billing" name="billing" value="yearly" /> Yearly</label>
+    </fieldset>
+  </fieldset>
+
+  <fieldset formArrayName="lines">
+    <legend>Lines (FormArray)</legend>
+    @for (line of rf.controls.lines.controls; track $index) {
+      <div [formGroupName]="$index">
+        <input formControlName="code" placeholder="code" required />
+        <input type="number" formControlName="amount" />
+      </div>
+    }
+    <button type="button" (click)="addLine()">Thêm dòng</button>
+  </fieldset>
+</form>
+
+<p>reactive valid: {{ rf.valid }}</p>
+
+<h2>Template-driven</h2>
+
+<form #td="ngForm">
+  <fieldset>
+    <legend>ngModel</legend>
+    <label>Nickname <input name="nickname" [(ngModel)]="tdModel.nickname" required /></label>
+    <label>Accepted <input type="checkbox" name="accepted" [(ngModel)]="tdModel.accepted" /></label>
+  </fieldset>
+</form>

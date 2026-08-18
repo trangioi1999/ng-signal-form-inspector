@@ -83,7 +83,8 @@
     return hasWritableValue && hasErrors;
   }
 
-  const sig = (st, key) => (typeof st[key] === 'function' ? safe(() => st[key]()) : undefined);
+  // `st` is null for reactive / template-driven nodes, which carry no FieldState.
+  const sig = (st, key) => (st && typeof st[key] === 'function' ? safe(() => st[key]()) : undefined);
 
   const fieldName = (st) => sig(st, 'name') ?? sig(st, 'keyInParent') ?? '';
 
@@ -95,6 +96,94 @@
     if (b && typeof b.focus === 'function') safe(() => b.focus());
     else safe(() => st.focusBoundControl?.()); // older experimental releases
   };
+
+  // ------------------------------------------------ reactive / template-driven
+
+  /**
+   * Duck-types `AbstractControl` (reactive forms and ngModel share it). We cannot
+   * `instanceof` it — the extension has no access to the app's @angular/forms
+   * instance — and a signal-forms FieldTree is a Proxy *function*, so the
+   * `typeof === 'object'` test already keeps the two worlds apart.
+   */
+  function isAbstractControl(v) {
+    return (
+      !!v &&
+      typeof v === 'object' &&
+      typeof v.setValue === 'function' &&
+      typeof v.markAsDirty === 'function' &&
+      typeof v.status === 'string' &&
+      'value' in v
+    );
+  }
+
+  const controlKind = (c) =>
+    Array.isArray(c.controls) ? 'array' : isPlainObject(c.controls) || c.controls ? 'object' : 'leaf';
+
+  /** Root = walk up `.parent` until it stops. */
+  function controlRoot(c) {
+    let root = c;
+    for (let i = 0; i < 50 && root.parent; i++) root = root.parent;
+    return root;
+  }
+
+  /**
+   * `required` is not readable from a reactive control: validators are opaque
+   * closures and we have no `Validators` reference to compare against. Fall back
+   * to the DOM attribute, or to the error the control itself reports.
+   */
+  const controlRequired = (c, el) =>
+    !!(el?.required || el?.getAttribute?.('required') !== null && el?.hasAttribute?.('required')) ||
+    !!safe(() => c.hasError('required'));
+
+  function traverseControl(control, path, ctx, depth, parent) {
+    if (ctx.nodes.length >= MAX_NODES) return null;
+    if (!isAbstractControl(control) || ctx.visited.has(control)) return null;
+    ctx.visited.add(control);
+
+    const kind = controlKind(control);
+    const el = ctx.byControl.get(control) || null;
+    const value = safe(() => control.value);
+    const errors = safe(() => control.errors) || {};
+
+    const node = {
+      path,
+      name: path,
+      key: path.split(/[.[]/).pop().replace(']', ''),
+      kind,
+      depth,
+      valueText: describeValue(value),
+      tsType: kind === 'leaf' ? tsTypeOf(value) : kind,
+      required: controlRequired(control, el),
+      disabled: !!control.disabled,
+      readonly: !!el?.readOnly,
+      hidden: false,
+      touched: !!control.touched,
+      dirty: !!control.dirty,
+      valid: control.status === 'VALID',
+      pending: control.status === 'PENDING',
+      errors: Object.keys(errors),
+      rendered: !!el,
+      children: [],
+      _state: null,
+      _tree: control,
+      _control: control,
+      _el: el,
+    };
+
+    ctx.nodes.push(node);
+    if (parent) parent.children.push(node);
+    if (depth >= MAX_DEPTH) return node;
+
+    const kids = control.controls;
+    if (Array.isArray(kids)) {
+      kids.forEach((child, i) => traverseControl(child, `${path}[${i}]`, ctx, depth + 1, node));
+    } else if (kids && typeof kids === 'object') {
+      for (const k of Object.keys(kids)) {
+        traverseControl(kids[k], path ? `${path}.${k}` : k, ctx, depth + 1, node);
+      }
+    }
+    return node;
+  }
 
   function describeValue(v) {
     if (v === null) return 'null';
@@ -127,9 +216,11 @@
     const components = [];
     const boundByName = new Map(); // field name -> element
     const boundStates = []; // { state, tree, el } for fields we can only see via the DOM
+    const byControl = new Map(); // AbstractControl -> element (reactive / ngModel)
+    const controlRoots = new Set(); // root FormGroup of every control we saw
 
     if (!ng) {
-      return { components, boundByName, boundStates, ngAvailable: false };
+      return { components, boundByName, boundStates, byControl, controlRoots, ngAvailable: false };
     }
 
     const all = document.querySelectorAll('*');
@@ -145,6 +236,16 @@
       if (!dirs || !dirs.length) continue;
 
       for (const d of dirs) {
+        // Reactive (formControlName / formControl / formGroup) and template-driven
+        // (ngModel / ngForm) directives all hang an AbstractControl off `.control`;
+        // the group directives expose `.form` as well.
+        for (const key of ['control', 'form']) {
+          const c = safe(() => d[key]);
+          if (!isAbstractControl(c)) continue;
+          if (!byControl.has(c)) byControl.set(c, el);
+          controlRoots.add(controlRoot(c));
+        }
+
         // v22 FormField: class property `field` (public name [formField]) plus a
         // `state` signal. Earlier experimental releases used [control].
         let st = safe(() => (typeof d.state === 'function' ? d.state() : null));
@@ -162,7 +263,7 @@
       }
     }
 
-    return { components, boundByName, boundStates, ngAvailable: true };
+    return { components, boundByName, boundStates, byControl, controlRoots, ngAvailable: true };
   }
 
   // ------------------------------------------------------- root form discovery
@@ -188,6 +289,12 @@
         out.push({ label: `${label}.${k}`, tree: v });
         continue;
       }
+      // `form = new FormGroup({...})` on the component — found even when nothing
+      // is bound yet, which is how unrendered reactive fields stay visible.
+      if (isAbstractControl(v)) {
+        out.push({ label: `${label}.${k}`, control: v });
+        continue;
+      }
       // One level into plain holders like `this.vm.form` or `this.store.form`.
       if (depth < 1 && v && typeof v === 'object' && !(v instanceof Node) && !Array.isArray(v)) {
         scanInstanceForRoots(v, `${label}.${k}`, out, depth + 1);
@@ -197,19 +304,28 @@
 
   function findRoots(components) {
     const found = [];
+    const controls = [];
     const seenStates = new Set();
+    const seenControls = new Set();
     for (const { instance, el } of components) {
       const label = instance?.constructor?.name || el.tagName.toLowerCase();
       const local = [];
       scanInstanceForRoots(instance, label, local);
       for (const r of local) {
+        if (r.control) {
+          const root = controlRoot(r.control);
+          if (seenControls.has(root)) continue;
+          seenControls.add(root);
+          controls.push({ label: r.label, control: root, host: el });
+          continue;
+        }
         const st = readState(r.tree);
         if (!st || seenStates.has(st)) continue;
         seenStates.add(st);
         found.push({ ...r, state: st, host: el });
       }
     }
-    return { roots: found, seenStates };
+    return { roots: found, controls, seenStates, seenControls };
   }
 
   // ------------------------------------------------------------- traversal
@@ -271,13 +387,13 @@
   }
 
   function scan() {
-    const { components, boundByName, boundStates, ngAvailable } = scanDom();
+    const { components, boundByName, boundStates, byControl, controlRoots, ngAvailable } = scanDom();
     if (!ngAvailable) {
       return { ngAvailable: false, forms: [], nodes: [], orphans: [] };
     }
 
-    const { roots } = findRoots(components);
-    const ctx = { nodes: [], visited: new Set(), boundByName };
+    const { roots, controls } = findRoots(components);
+    const ctx = { nodes: [], visited: new Set(), boundByName, byControl };
     const forms = [];
 
     for (const r of roots) {
@@ -288,6 +404,25 @@
       // Re-path descendants now that the root has a display name.
       relabel(rootNode, rootNode.path);
       forms.push({ label: r.label, root: rootNode, count: ctx.nodes.length - before });
+    }
+
+    // Reactive + template-driven roots: those found on a component instance, plus
+    // any reached only through a bound directive (form built in a service, ngForm).
+    const controlSeeds = controls.slice();
+    for (const root of controlRoots) {
+      if (controlSeeds.some((c) => c.control === root)) continue;
+      // A standalone `ngModel` (no parent form) is its own root: name it after the
+      // input, otherwise every one of them would be labelled "form".
+      const el = byControl.get(root);
+      const label = (!root.controls && el?.name) || 'form';
+      controlSeeds.push({ label, control: root });
+    }
+    for (const seed of controlSeeds) {
+      const before = ctx.nodes.length;
+      const label = seed.label.split('.').pop() || 'form';
+      const rootNode = traverseControl(seed.control, label, ctx, 0, null);
+      if (!rootNode) continue;
+      forms.push({ label: seed.label, root: rootNode, count: ctx.nodes.length - before });
     }
 
     // Bound fields not reachable from a discovered root (form lives in a service,
@@ -394,10 +529,66 @@
 
   // ------------------------------------------------------------- auto-fill
 
+  // Seeded PRNG: values differ every run, but passing the same seed to fill()
+  // reproduces a run exactly — useful when a generated value triggers a bug.
+  let rndState = 0;
+  function seedRandom(seed) {
+    rndState = (seed === undefined ? Date.now() : seed) >>> 0;
+  }
+  function rnd() {
+    rndState = (rndState + 0x6d2b79f5) >>> 0;
+    let t = rndState;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  const rndInt = (lo, hi) => lo + Math.floor(rnd() * (hi - lo + 1));
+  const pick = (arr) => arr[Math.floor(rnd() * arr.length)];
+
+  const WORDS = ['alpha', 'bravo', 'delta', 'echo', 'kilo', 'lima', 'nova', 'sierra', 'tango', 'zulu'];
+
+  /**
+   * The value an `<option>` really carries. Angular rewrites the DOM value in two
+   * cases, so reading `option.value` alone would feed the form garbage:
+   *  - `<select multiple>`: every option becomes `"<id>: <value>"`, the real value
+   *    kept on the option directive as `_value`;
+   *  - `[ngValue]` on a single select: same encoding, real value in the select's
+   *    `_optionMap`.
+   */
+  function optionValue(opt) {
+    const ng = ngDebugApi();
+    const dirs = ng ? safe(() => ng.getDirectives(opt), null) : null;
+    for (const d of dirs || []) {
+      if (d._value !== undefined) return d._value;
+      const map = d._select?._optionMap;
+      if (map && typeof map.get === 'function' && map.has(d.id)) return map.get(d.id);
+    }
+    return opt.value;
+  }
+
+  /** Options a `<select>` offers, minus the empty placeholder and disabled ones. */
+  const usableOptions = (el) =>
+    Array.from(el.options || [])
+      .filter((o) => !o.disabled)
+      .map((o) => optionValue(o))
+      .filter((v) => v !== '' && v != null);
+
+  /**
+   * Radios / checkboxes that belong to the same group as `el`. Matching `name` in
+   * JS rather than in a selector avoids both escaping and the `CSS` identifier,
+   * which is shadowed in this scope by the stylesheet constant.
+   */
+  function siblingInputs(el, type) {
+    if (!el || !el.name) return [];
+    return Array.from(document.querySelectorAll(`input[type=${type}]`)).filter(
+      (i) => i.name === el.name && !i.disabled
+    );
+  }
+
   function fakeValue(node) {
     const st = node._state;
     const el = node._el;
-    const current = safe(() => st.value());
+    const current = node._control ? safe(() => node._control.value) : safe(() => st.value());
     const min = sig(st, 'min');
     const max = sig(st, 'max');
     const minLength = sig(st, 'minLength');
@@ -405,19 +596,42 @@
     const pattern = sig(st, 'pattern');
     const label = String(node.key ?? node.name ?? 'field');
 
+    // <select multiple> and multi-checkbox groups both hold an array.
+    if (el && el.tagName === 'SELECT' && el.multiple) {
+      const opts = usableOptions(el);
+      if (!opts.length) return undefined;
+      const take = rndInt(1, Math.min(2, opts.length));
+      return opts.slice().sort(() => rnd() - 0.5).slice(0, take);
+    }
+
+    if (el && el.type === 'checkbox') {
+      const group = siblingInputs(el, 'checkbox');
+      if (group.length > 1 || Array.isArray(current)) {
+        const take = rndInt(1, Math.max(1, Math.min(2, group.length)));
+        const shuffled = group.slice().sort(() => rnd() - 0.5);
+        return shuffled.slice(0, take).map((i) => i.value);
+      }
+      return true; // single checkbox: tick it, so a `requiredTrue` passes
+    }
+
+    if (el && el.type === 'radio') {
+      const group = siblingInputs(el, 'radio');
+      if (group.length) return pick(group).value;
+    }
+
     if (typeof current === 'boolean') return true;
 
     if (typeof current === 'number') {
-      let n = typeof min === 'number' ? min : 1;
-      if (typeof max === 'number' && n > max) n = max;
-      return n;
+      const lo = typeof min === 'number' ? min : 1;
+      const hi = typeof max === 'number' ? max : lo + 50;
+      return rndInt(lo, Math.max(lo, hi));
     }
 
     if (current instanceof Date) return new Date();
 
     if (el && el.tagName === 'SELECT') {
-      const opt = Array.from(el.options).find((o) => o.value !== '' && !o.disabled);
-      return opt ? opt.value : current;
+      const opts = usableOptions(el);
+      return opts.length ? pick(opts) : current;
     }
 
     // Anything with a regex constraint is skipped — we would just create errors.
@@ -426,26 +640,48 @@
     }
 
     const type = (el && el.getAttribute && el.getAttribute('type')) || '';
-    if (type === 'email' || /mail/i.test(label)) return 'test.user@example.com';
-    if (type === 'tel' || /phone|tel|mobile/i.test(label)) return '0901234567';
-    if (type === 'url' || /url|website|link/i.test(label)) return 'https://example.com';
-    if (type === 'date') return '2026-08-18';
-    if (type === 'time') return '09:30';
-    if (type === 'datetime-local') return '2026-08-18T09:30';
-    if (type === 'color') return '#3366ff';
-    if (type === 'password') return 'Passw0rd!23';
-    if (type === 'number') return String(typeof min === 'number' ? min : 1);
+    const tag = pick(WORDS);
+    const pad = (n) => String(n).padStart(2, '0');
+    const randomDate = () => `20${rndInt(20, 26)}-${pad(rndInt(1, 12))}-${pad(rndInt(1, 28))}`;
+    if (type === 'email' || /mail/i.test(label)) return `${tag}.${rndInt(100, 999)}@example.com`;
+    if (type === 'tel' || /phone|tel|mobile/i.test(label)) return `09${rndInt(10000000, 99999999)}`;
+    if (type === 'url' || /url|website|link/i.test(label)) return `https://${tag}.example.com`;
+    if (type === 'date') return randomDate();
+    if (type === 'time') return `${pad(rndInt(0, 23))}:${pad(rndInt(0, 59))}`;
+    if (type === 'datetime-local') return `${randomDate()}T${pad(rndInt(0, 23))}:${pad(rndInt(0, 59))}`;
+    if (type === 'color') return `#${rndInt(0x100000, 0xffffff).toString(16)}`;
+    if (type === 'password') return `Pw${rndInt(1000, 9999)}!aA`;
+    if (type === 'number') return String(rndInt(typeof min === 'number' ? min : 1, 99));
 
     if (typeof current === 'string' || current === '' || current == null) {
-      let s = `${label} test`;
-      if (typeof minLength === 'number') while (s.length < minLength) s += 'x';
+      let s = `${label}-${tag}${rndInt(1, 999)}`;
+      if (typeof minLength === 'number') while (s.length < minLength) s += pick(WORDS);
       if (typeof maxLength === 'number' && s.length > maxLength) s = s.slice(0, maxLength);
       return s;
     }
     return undefined;
   }
 
-  function autoFill(nodes) {
+  /** Writes through whichever form API owns the node. */
+  function writeValue(node, v) {
+    if (node._control) {
+      return safe(() => {
+        node._control.setValue(v);
+        node._control.markAsDirty();
+        node._control.markAsTouched();
+        node._control.updateValueAndValidity();
+        return true;
+      }, false);
+    }
+    return safe(() => {
+      node._state.value.set(v);
+      node._state.markAsDirty?.();
+      return true;
+    }, false);
+  }
+
+  function autoFill(nodes, seed) {
+    seedRandom(seed);
     let filled = 0;
     let skipped = 0;
     for (const n of leaves(nodes)) {
@@ -458,12 +694,7 @@
         skipped++;
         continue;
       }
-      const ok = safe(() => {
-        n._state.value.set(v);
-        n._state.markAsDirty?.();
-        return true;
-      }, false);
-      ok ? filled++ : skipped++;
+      writeValue(n, v) ? filled++ : skipped++;
     }
     return { filled, skipped };
   }
@@ -533,6 +764,18 @@
   }
   .xray-label.err { color:#ffd4d4; background:#3a1414ee; border-color:#ff8a8a88; }
   .xray-label.off { opacity:.55; }
+
+  /* fields the app has not rendered have no element to sit under — list them instead */
+  .ghosts {
+    position:fixed; top:12px; right:12px; z-index:2147483646;
+    width:230px; max-height:44vh; overflow:auto; padding:7px 9px;
+    font: 11px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color:#cdd6ff; background:#14161bf5; border:1px solid #3a2f5a; border-radius:8px;
+    box-shadow:0 8px 24px rgba(0,0,0,.45);
+  }
+  .ghosts .head { color:#9a7fff; font-size:10px; letter-spacing:.05em; margin-bottom:4px; }
+  .ghosts .g { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .ghosts .g.err { color:#ff8a8a; }
   `;
 
   const state = {
@@ -631,6 +874,39 @@
     }
     shadow.appendChild(frag);
     positionXray();
+    drawGhosts();
+  }
+
+  /**
+   * Fields inside a closed `@if` / `*ngIf` have no element to label, so they get
+   * a pinned list instead. Hidden while the panel is open — the panel already
+   * lists them behind its "chưa render" filter, and both sit top-right.
+   */
+  function drawGhosts() {
+    const shadow = ensureHost();
+    shadow.querySelector('.ghosts')?.remove();
+    if (!state.xray || state.open) return;
+
+    const res = state.result;
+    if (!res || !res.ngAvailable) return;
+    const ghosts = res.nodes.filter((n) => n.kind === 'leaf' && !n.rendered);
+    if (!ghosts.length) return;
+
+    const box = document.createElement('div');
+    box.className = 'ghosts';
+    const head = document.createElement('div');
+    head.className = 'head';
+    head.textContent = `CHƯA RENDER · ${ghosts.length}`;
+    box.appendChild(head);
+
+    for (const n of ghosts.slice(0, XRAY_MAX)) {
+      const row = document.createElement('div');
+      row.className = 'g' + (n.errors?.length ? ' err' : '');
+      row.textContent =
+        n.path + (n.required ? ' *' : '') + (n.errors?.length ? ` — ${n.errors.join(',')}` : '');
+      box.appendChild(row);
+    }
+    shadow.appendChild(box);
   }
 
   /** `visibility:hidden`, `opacity:0` and a `display:none` ancestor all keep a non-zero rect. */
@@ -682,7 +958,39 @@
   }
 
   const XRAY_LISTEN = { capture: true, passive: true };
+  const RESCAN_DEBOUNCE = 400;
+  const CONTROL_TAGS = /^(?:INPUT|SELECT|TEXTAREA)$/;
   let xrayObserver = null;
+  let rescanTimer = 0;
+
+  /** True when a mutation added or removed a form control (directly or nested). */
+  function touchesControls(records) {
+    for (const rec of records) {
+      if (rec.type !== 'childList') continue;
+      for (const list of [rec.addedNodes, rec.removedNodes]) {
+        for (const node of list) {
+          if (node.nodeType !== 1) continue;
+          if (CONTROL_TAGS.test(node.tagName)) return true;
+          if (node.querySelector && node.querySelector('input, select, textarea')) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Cheap path on every mutation: reposition existing labels. Expensive path only
+   * when controls come or go (new rows, a route change): scan the page again so
+   * freshly rendered fields get labels without the user clicking the badge.
+   */
+  function onMutations(records) {
+    positionXray();
+    if (!touchesControls(records)) return;
+    clearTimeout(rescanTimer);
+    rescanTimer = setTimeout(() => {
+      if (state.xray) rescan();
+    }, RESCAN_DEBOUNCE);
+  }
 
   function xrayListeners(on) {
     const method = on ? 'addEventListener' : 'removeEventListener';
@@ -699,7 +1007,7 @@
     }
     if (xrayObserver) return;
     // positionXray() coalesces into one rAF, so a burst of mutations costs one pass.
-    xrayObserver = new MutationObserver(positionXray);
+    xrayObserver = new MutationObserver(onMutations);
     xrayObserver.observe(document.documentElement, {
       childList: true,
       subtree: true,
@@ -712,8 +1020,13 @@
     const next = force === undefined ? !state.xray : !!force;
     state.xray = next;
     xrayListeners(next);
-    if (next) rescan();
-    else clearXray();
+    if (next) {
+      rescan();
+    } else {
+      clearTimeout(rescanTimer);
+      clearXray();
+      drawGhosts(); // state.xray is false now, so this only removes the box
+    }
     renderLauncher();
     return next;
   }
@@ -864,7 +1177,9 @@
           if (n._el) {
             n._el.scrollIntoView({ block: 'center', behavior: 'smooth' });
             setTimeout(() => highlight(n._el), 250);
-            focusField(n._state);
+            // Reactive controls have no FieldState to ask; focus the element itself.
+            if (n._control) safe(() => n._el.focus());
+            else focusField(n._state);
           }
           console.log('[ngfi]', n.path, { state: n._state, tree: n._tree, el: n._el });
         };
@@ -908,6 +1223,7 @@
     state.open = force === undefined ? !state.open : force;
     if (state.open) rescan();
     render();
+    drawGhosts(); // the panel covers the same corner: hide the box while it is open
   }
 
   // ------------------------------------------------------------ public API
@@ -925,7 +1241,7 @@
     paths: () => toPathList(scan().nodes).split('\n'),
     ts: () => scan().forms.map(toTsInterface).join('\n\n'),
     json: () => toJson(scan().nodes),
-    fill: () => autoFill(scan().nodes),
+    fill: (seed) => autoFill(scan().nodes, seed),
     toggle,
     xray: toggleXray,
   };
